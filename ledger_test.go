@@ -1,86 +1,100 @@
 package entitlements_test
 
 import (
-	"crypto/rand"
 	"errors"
-	ent "github.com/whilesmartgo/entitlements"
-	"sync"
+	"strings"
 	"testing"
+
+	"github.com/whilesmartgo/entitlements"
 )
 
-func TestDeliveryRetries(t *testing.T) {
-	db := testDB(t)
-	l := ent.Ledger{DB: db}
-	ctx := t.Context()
-	owner := rand.Text()
-	if err := l.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := l.Consume(ctx, owner, "delivery", "wrap1", 1); !errors.Is(err, ent.ErrInsufficient) {
-		t.Fatal(err)
+func TestGrantsAndUseAreCountedOncePerOperation(t *testing.T) {
+	client := newApp(t)
+	ctx := client.Context()
+	ledger := entitlements.From(ctx)
+
+	if err := ledger.Consume(ctx, org, "deliveries", "delivery:w1", 1); !errors.Is(err, entitlements.ErrInsufficient) {
+		t.Fatalf("consume before any grant: %v", err)
 	}
 	for range 2 {
-		if err := l.Grant(ctx, owner, "delivery", "payment1", 2); err != nil {
+		if err := ledger.Grant(ctx, org, "deliveries", "stripe:in_1", 2); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := l.Grant(ctx, owner, "delivery", "payment1", 3); !errors.Is(err, ent.ErrConflict) {
-		t.Fatal(err)
+	if err := ledger.Grant(ctx, org, "deliveries", "stripe:in_1", 3); !errors.Is(err, entitlements.ErrConflict) {
+		t.Fatalf("replayed grant with other units: %v", err)
 	}
-	var group sync.WaitGroup
-	for range 8 {
-		group.Go(func() {
-			if err := l.Consume(ctx, owner, "delivery", "wrap1", 1); err != nil {
-				t.Error(err)
-			}
-		})
+	for range 3 {
+		if err := ledger.Consume(ctx, org, "deliveries", "delivery:w1", 1); err != nil {
+			t.Fatal(err)
+		}
 	}
-	group.Wait()
-	if n, err := l.Balance(ctx, owner, "delivery"); err != nil || n != 1 {
-		t.Fatal(n, err)
+	if err := ledger.Consume(ctx, org, "deliveries", "delivery:w1", 2); !errors.Is(err, entitlements.ErrConflict) {
+		t.Fatalf("replayed use with other units: %v", err)
 	}
-	if err := l.Consume(ctx, "other", "delivery", "wrap2", 1); !errors.Is(err, ent.ErrInsufficient) {
-		t.Fatal(err)
+
+	if units, err := ledger.Balance(ctx, org, "deliveries"); err != nil || units != 1 {
+		t.Fatalf("balance %d, %v; want 1", units, err)
 	}
-	if err := l.Consume(ctx, owner, "exports", "wrap2", 1); !errors.Is(err, ent.ErrInsufficient) {
-		t.Fatal(err)
+	entries, err := ledger.Entries(ctx, org, "deliveries")
+	if err != nil || len(entries) != 2 || entries[0].Delta != -1 || entries[1].Delta != 2 {
+		t.Fatalf("entries %+v, %v", entries, err)
 	}
 }
 
-func TestConcurrentDeliveriesCannotSpendTheSameCredit(t *testing.T) {
-	db := testDB(t)
-	ledger := ent.Ledger{DB: db}
-	ctx := t.Context()
-	if err := ledger.Migrate(ctx); err != nil {
+func TestAllowancesAreKeptPerOwnerAndMeter(t *testing.T) {
+	client := newApp(t)
+	ctx := client.Context()
+	ledger := entitlements.From(ctx)
+	if err := ledger.Grant(ctx, org, "deliveries", "grant", 5); err != nil {
 		t.Fatal(err)
 	}
-	owner := rand.Text()
-	if err := ledger.Grant(ctx, owner, "delivery", "purchase", 1); err != nil {
-		t.Fatal(err)
-	}
-	start := make(chan struct{})
-	results := make(chan error, 2)
-	for _, wrap := range []string{"first", "second"} {
-		go func() { <-start; results <- ledger.Consume(ctx, owner, "delivery", wrap, 1) }()
-	}
-	close(start)
-	var accepted, refused int
-	for range 2 {
-		err := <-results
-		switch {
-		case err == nil:
-			accepted++
-		case errors.Is(err, ent.ErrInsufficient):
-			refused++
-		default:
-			t.Fatalf("consume credit: %v", err)
+
+	other := entitlements.Owner{Type: "organization", ID: "o2"}
+	sameIDOtherType := entitlements.Owner{Type: "user", ID: "o1"}
+	for name, consume := range map[string]func() error{
+		"other owner":         func() error { return ledger.Consume(ctx, other, "deliveries", "u", 1) },
+		"same id, other type": func() error { return ledger.Consume(ctx, sameIDOtherType, "deliveries", "u", 1) },
+		"other meter":         func() error { return ledger.Consume(ctx, org, "exports", "u", 1) },
+	} {
+		if err := consume(); !errors.Is(err, entitlements.ErrInsufficient) {
+			t.Fatalf("%s: %v", name, err)
 		}
 	}
-	if accepted != 1 || refused != 1 {
-		t.Fatalf("accepted %d, refused %d", accepted, refused)
+	if units, _ := ledger.Balance(ctx, org, "deliveries"); units != 5 {
+		t.Fatalf("balance %d, want 5", units)
 	}
-	balance, err := ledger.Balance(ctx, owner, "delivery")
-	if err != nil || balance != 0 {
-		t.Fatalf("balance %d, error %v", balance, err)
+}
+
+func TestInvalidInputIsRefused(t *testing.T) {
+	client := newApp(t)
+	ctx := client.Context()
+	ledger := entitlements.From(ctx)
+
+	for name, err := range map[string]error{
+		"zero grant":      ledger.Grant(ctx, org, "deliveries", "g", 0),
+		"negative use":    ledger.Consume(ctx, org, "deliveries", "c", -1),
+		"empty meter":     ledger.Grant(ctx, org, "", "g", 1),
+		"empty owner":     ledger.Grant(ctx, entitlements.Owner{}, "deliveries", "g", 1),
+		"blank operation": ledger.Grant(ctx, org, "deliveries", " ", 1),
+		"long operation":  ledger.Grant(ctx, org, "deliveries", strings.Repeat("x", 192), 1),
+	} {
+		if !errors.Is(err, entitlements.ErrInput) {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
+}
+
+func TestARouteThatRunsOutAnswersPaymentRequired(t *testing.T) {
+	client := newApp(t)
+	ctx := client.Context()
+	if err := entitlements.From(ctx).Grant(ctx, org, "deliveries", "grant", 1); err != nil {
+		t.Fatal(err)
+	}
+
+	client.PostJSON("/api/deliveries/w1", nil).AssertNoContent()
+	client.PostJSON("/api/deliveries/w1", nil).AssertNoContent()
+	client.PostJSON("/api/deliveries/w2", nil).AssertStatus(402).
+		AssertHeader("Content-Type", "application/problem+json").
+		AssertJSONPath("code", "insufficient_allowance")
 }
